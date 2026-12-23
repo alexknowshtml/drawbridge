@@ -1,5 +1,6 @@
 services:
   app:
+    mem_limit: 256m  # memory cap, at least 1.5x observed peak (andy#2478)
     build:
       context: .
       dockerfile: Dockerfile
