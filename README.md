@@ -128,7 +128,9 @@ systemctl --user start drawbridge.service
 
 ### Sessions
 
-Sessions are created automatically when you first push elements to a session ID. Session IDs come from the URL hash: `http://host/#session-name`.
+Sessions are created automatically when you first push elements to a session ID. Session IDs come from the URL hash: `http://host/#session-name`. IDs may only use letters, numbers, `-` and `_` (1-64 characters); anything else gets a 400.
+
+Image uploads (`POST /api/session/:id/files`) accept PNG, JPEG, GIF or WebP up to 5 MB.
 
 #### `POST /api/session/:id/elements`
 

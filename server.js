@@ -36,6 +36,16 @@ const DATA_DIR = process.env.DRAWBRIDGE_DATA_DIR || join(import.meta.dirname, 'd
 const SNAPSHOT_INTERVAL_MS = 5 * 60 * 1000; // Write snapshot every 5 minutes
 const SNAPSHOT_HISTORY_LIMIT = 50; // Keep this many versioned snapshots per session (~4 hours at 5-min intervals)
 
+// Session and file IDs become file names and storage keys, so only allow a safe
+// shape. Anything else (e.g. "../x", which Express decodes from "..%2Fx") gets a 400.
+const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const isSafeId = (id) => typeof id === 'string' && SAFE_ID.test(id);
+
+// Image uploads go to public DO Spaces. Only raster image types, capped in size.
+// SVG is left out on purpose: it can carry script and is served public-read.
+const UPLOAD_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
+
 // Ensure data directory exists
 mkdirSync(DATA_DIR, { recursive: true });
 
@@ -367,6 +377,16 @@ app.use((_req, res, next) => {
   next();
 });
 
+// Reject unsafe IDs on every route that takes them
+app.param('id', (req, res, next, id) => {
+  if (!isSafeId(id)) return res.status(400).json({ error: 'Invalid session ID' });
+  next();
+});
+app.param('fileId', (req, res, next, id) => {
+  if (!isSafeId(id)) return res.status(400).json({ error: 'Invalid file ID' });
+  next();
+});
+
 // Health check
 app.get('/health', (_req, res) => {
   const sessionCount = sessions.size;
@@ -514,14 +534,27 @@ app.post('/api/session/:id/undo', (req, res) => {
 });
 
 // Upload a file (image) to DO Spaces
+// Residual risk (andy#2492): there is no login, so anyone who can reach the site
+// can upload. The site is tailnet-only in Caddy; these limits cap what an upload can be.
 app.post('/api/session/:id/files', async (req, res) => {
-  if (!isSpacesEnabled()) {
-    return res.status(503).json({ error: 'Image storage not configured' });
-  }
-
-  const { fileId, dataURL, mimeType } = req.body;
+  const { fileId, dataURL, mimeType } = req.body || {};
   if (!fileId || !dataURL || !mimeType) {
     return res.status(400).json({ error: 'Missing fileId, dataURL, or mimeType' });
+  }
+  if (!isSafeId(fileId)) {
+    return res.status(400).json({ error: 'Invalid file ID' });
+  }
+  if (typeof dataURL !== 'string' || !UPLOAD_MIME_TYPES.has(mimeType) || !dataURL.startsWith(`data:${mimeType};base64,`)) {
+    return res.status(400).json({ error: 'Only PNG, JPEG, GIF or WebP images are allowed' });
+  }
+  const b64 = dataURL.slice(`data:${mimeType};base64,`.length);
+  const decodedBytes = Math.floor(b64.length * 3 / 4);
+  if (decodedBytes > UPLOAD_MAX_BYTES) {
+    return res.status(413).json({ error: `Image too large (max ${UPLOAD_MAX_BYTES / 1024 / 1024} MB)` });
+  }
+
+  if (!isSpacesEnabled()) {
+    return res.status(503).json({ error: 'Image storage not configured' });
   }
 
   try {
@@ -603,9 +636,12 @@ app.get('/api/session/:id/versions', (req, res) => {
 
 // Restore a session from a specific versioned snapshot
 app.post('/api/session/:id/restore', (req, res) => {
-  const { timestamp } = req.body;
+  const { timestamp } = req.body || {};
   if (!timestamp) {
     return res.status(400).json({ error: 'Missing timestamp' });
+  }
+  if (!/^\d{1,20}$/.test(String(timestamp))) {
+    return res.status(400).json({ error: 'Invalid timestamp' });
   }
 
   const result = restoreSnapshot(req.params.id, timestamp);
@@ -634,6 +670,10 @@ const httpServer = createServer(app);
 httpServer.on('upgrade', (request, socket, head) => {
   const { pathname } = parse(request.url || '');
   const match = pathname?.match(/^\/ws\/(.+)$/);
+  if (match && !isSafeId(match[1])) {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    return;
+  }
   if (match) {
     wss.handleUpgrade(request, socket, head, (ws) => wss.emit('connection', ws, request));
   } else {
